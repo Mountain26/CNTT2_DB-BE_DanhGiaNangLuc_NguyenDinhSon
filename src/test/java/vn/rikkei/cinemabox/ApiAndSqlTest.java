@@ -110,7 +110,7 @@ class ApiAndSqlTest {
     }
 
     @Test
-    void createCustomerSuccessValidationConflictAndBadJson() throws Exception {
+    void createCustomerSuccessValidationAndConflict() throws Exception {
         String validBody = """
                 {
                   "fullName": "Trần Thị Thu",
@@ -153,6 +153,50 @@ class ApiAndSqlTest {
                 .andExpect(jsonPath("$.details[*].field", hasItem("email")))
                 .andExpect(jsonPath("$.details[*].field", hasItem("phone")))
                 .andExpect(jsonPath("$.details[*].field", hasItem("memberLevel")));
+    }
+
+    @Test
+    void unreadableBodiesReturnBadRequestWithoutChangingData() throws Exception {
+        Long customersBefore = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM customers", Long.class);
+        Long bookingsBefore = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM bookings", Long.class);
+        Long seatsBefore = jdbcTemplate.queryForObject("SELECT SUM(available_seats) FROM showtimes", Long.class);
+        for (String endpoint : List.of("/api/customers", "/api/bookings")) {
+            for (String body : List.of("{", "", "null", "[]")) {
+                mvc.perform(post(endpoint).contentType(MediaType.APPLICATION_JSON).content(body))
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.status").value(400))
+                        .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                        .andExpect(jsonPath("$.message").isNotEmpty())
+                        .andExpect(jsonPath("$.path").value(endpoint))
+                        .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                        .andExpect(jsonPath("$.details").isEmpty());
+            }
+        }
+        assertEquals(customersBefore, jdbcTemplate.queryForObject("SELECT COUNT(*) FROM customers", Long.class));
+        assertEquals(bookingsBefore, jdbcTemplate.queryForObject("SELECT COUNT(*) FROM bookings", Long.class));
+        assertEquals(seatsBefore, jdbcTemplate.queryForObject("SELECT SUM(available_seats) FROM showtimes", Long.class));
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void roomStatisticsCountEachShowtimeOnce() throws Exception {
+        // Một suất có hai lượt CONFIRMED và một lượt CANCELLED; một phòng chưa có suất.
+        jdbcTemplate.update("INSERT INTO rooms (name, total_seats) VALUES ('Review sold room', 20), ('Review empty room', 20)");
+        Long roomId = jdbcTemplate.queryForObject("SELECT id FROM rooms WHERE name = 'Review sold room'", Long.class);
+        Long movieId = jdbcTemplate.queryForObject("SELECT MIN(id) FROM movies", Long.class);
+        Long customerId = jdbcTemplate.queryForObject("SELECT MIN(id) FROM customers", Long.class);
+        jdbcTemplate.update("INSERT INTO showtimes (movie_id, room_id, start_time, price, available_seats) VALUES (?, ?, CURRENT_TIMESTAMP, 100000, 17)", movieId, roomId);
+        Long showtimeId = jdbcTemplate.queryForObject("SELECT id FROM showtimes WHERE room_id = ?", Long.class, roomId);
+        for (String bookingStatus : List.of("CONFIRMED", "CONFIRMED", "CANCELLED")) {
+            jdbcTemplate.update("INSERT INTO bookings (customer_id, showtime_id, quantity, total_amount, status, payment_ref) VALUES (?, ?, 1, 100000, ?, 'REVIEW-PAY')", customerId, showtimeId, bookingStatus);
+        }
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(Files.readString(Path.of("sql/fresher/f2_doanh_thu_theo_phong.sql")));
+        Map<String, Object> sold = rows.stream().filter(row -> "Review sold room".equals(row.get("room_name"))).findFirst().orElseThrow();
+        Map<String, Object> empty = rows.stream().filter(row -> "Review empty room".equals(row.get("room_name"))).findFirst().orElseThrow();
+        assertEquals(1L, ((Number) sold.get("so_suat")).longValue());
+        assertEquals(200000L, ((Number) sold.get("doanh_thu")).longValue());
+        assertEquals(0L, ((Number) empty.get("so_suat")).longValue());
+        assertEquals(0L, ((Number) empty.get("doanh_thu")).longValue());
     }
 
     @Test
